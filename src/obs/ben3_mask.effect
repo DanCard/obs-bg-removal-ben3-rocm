@@ -1,0 +1,102 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d mask_tex;
+
+uniform float2 src_mul;
+uniform float2 src_add;
+uniform float2 mask_mul;
+uniform float2 mask_add;
+
+uniform float soft_min;
+uniform float soft_max;
+
+sampler_state srcSampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pointSampler {
+	Filter   = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state maskSampler {
+	Filter      = Linear;
+	AddressU    = Border;
+	AddressV    = Border;
+	BorderColor = 00000000;
+};
+
+struct VertDataIn {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+struct VertDataOut {
+	float4 pos     : POSITION;
+	float2 src_uv  : TEXCOORD0;
+	float2 mask_uv : TEXCOORD1;
+};
+
+VertDataOut VSBen3(VertDataIn v_in)
+{
+	VertDataOut v_out;
+	v_out.pos     = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.src_uv  = v_in.uv * src_mul + src_add;
+	v_out.mask_uv = v_in.uv * mask_mul + mask_add;
+	return v_out;
+}
+
+float SampleSoftMask(float2 mask_uv)
+{
+	float a = mask_tex.Sample(maskSampler, mask_uv).r;
+	float denom = max(soft_max - soft_min, 0.0001);
+	return saturate((a - soft_min) / denom);
+}
+
+float4 PSBen3Composite(VertDataOut v_in) : TARGET
+{
+	float4 rgba = image.Sample(srcSampler, v_in.src_uv);
+	float m = SampleSoftMask(v_in.mask_uv);
+	return float4(rgba.rgb, rgba.a * m);
+}
+
+float4 PSBen3DebugMask(VertDataOut v_in) : TARGET
+{
+	float m = SampleSoftMask(v_in.mask_uv);
+	return float4(m, m, m, 1.0);
+}
+
+float4 PSBen3CopyCrop(VertDataOut v_in) : TARGET
+{
+	return image.Sample(pointSampler, v_in.src_uv);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSBen3(v_in);
+		pixel_shader  = PSBen3Composite(v_in);
+	}
+}
+
+technique DrawDebugMask
+{
+	pass
+	{
+		vertex_shader = VSBen3(v_in);
+		pixel_shader  = PSBen3DebugMask(v_in);
+	}
+}
+
+technique CopyCrop
+{
+	pass
+	{
+		vertex_shader = VSBen3(v_in);
+		pixel_shader  = PSBen3CopyCrop(v_in);
+	}
+}
