@@ -1,0 +1,11 @@
+build/
+models/*.gguf
+models/*.pth
+*.o
+*.so
+*.png
+*.mp4
+*.mkv
+.cache/
+__pycache__/
+*.pyc
