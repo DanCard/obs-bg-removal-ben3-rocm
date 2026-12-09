@@ -74,19 +74,23 @@ __global__ void k_rgb_u8_to_f16_chw(const uint8_t* __restrict__ rgb,
     chw[2 * n_pixels + i] = __float2half(b);
 }
 
+__device__ __forceinline__ __half f2h_safe(float v) {
+    return __float2half(fminf(fmaxf(v, -65000.0f), 65000.0f));
+}
+
 __global__ void k_f32_to_f16(const float* __restrict__ src,
                              __half* __restrict__ dst,
                              int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half(src[i]);
+    if (i < n) dst[i] = f2h_safe(src[i]);
 }
 
 // Convert patch_embed output [C=768, N_patch] (NCHW FP16) + bias[C] (F32) +
-// prefix_tokens[5, 768] (F32) -> tokens[N_tok, 768] (FP16)
+// prefix_tokens[5, 768] (F32) -> tokens[N_tok, 768] (F32 residual stream)
 __global__ void k_patch_and_prefix(const __half* __restrict__ patch_nchw,
                                    const float* __restrict__ patch_b,
                                    const float* __restrict__ prefix_tok,
-                                   __half* __restrict__ out_tok,
+                                   float* __restrict__ out_tok,
                                    int n_prefix, int n_patches, int C) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = (n_prefix + n_patches) * C;
@@ -94,16 +98,16 @@ __global__ void k_patch_and_prefix(const __half* __restrict__ patch_nchw,
     const int tok = idx / C;
     const int c = idx % C;
     if (tok < n_prefix) {
-        out_tok[idx] = __float2half(prefix_tok[idx]);
+        out_tok[idx] = prefix_tok[idx];
     } else {
         const int p = tok - n_prefix;
-        const float v = __half2float(patch_nchw[c * n_patches + p]) + patch_b[c];
-        out_tok[idx] = __float2half(v);
+        out_tok[idx] = __half2float(patch_nchw[c * n_patches + p]) + patch_b[c];
     }
 }
 
 // LayerNorm over C=768 (1 block of 256 threads per token, 3 elements/thread)
-__global__ void k_layernorm_768(const __half* __restrict__ x,
+// Reads FP32 residual stream x, writes FP16 normalized y
+__global__ void k_layernorm_768(const float* __restrict__ x,
                                 const float* __restrict__ w,
                                 const float* __restrict__ b,
                                 __half* __restrict__ y,
@@ -111,12 +115,12 @@ __global__ void k_layernorm_768(const __half* __restrict__ x,
     const int tok = blockIdx.x;
     if (tok >= n_tokens) return;
     const int tid = threadIdx.x;  // 0..255
-    const __half* xr = x + tok * 768;
+    const float* xr = x + tok * 768;
     __half* yr = y + tok * 768;
 
-    const float v0 = __half2float(xr[tid]);
-    const float v1 = __half2float(xr[tid + 256]);
-    const float v2 = __half2float(xr[tid + 512]);
+    const float v0 = xr[tid];
+    const float v1 = xr[tid + 256];
+    const float v2 = xr[tid + 512];
 
     __shared__ float smem[256];
     float s = v0 + v1 + v2;
@@ -127,6 +131,7 @@ __global__ void k_layernorm_768(const __half* __restrict__ x,
         __syncthreads();
     }
     const float mean = smem[0] * (1.0f / 768.0f);
+    __syncthreads();
 
     const float d0 = v0 - mean;
     const float d1 = v1 - mean;
@@ -139,9 +144,9 @@ __global__ void k_layernorm_768(const __half* __restrict__ x,
     }
     const float inv_std = rsqrtf(smem[0] * (1.0f / 768.0f) + eps);
 
-    yr[tid]       = __float2half(d0 * inv_std * w[tid]       + b[tid]);
-    yr[tid + 256] = __float2half(d1 * inv_std * w[tid + 256] + b[tid + 256]);
-    yr[tid + 512] = __float2half(d2 * inv_std * w[tid + 512] + b[tid + 512]);
+    yr[tid]       = f2h_safe(d0 * inv_std * w[tid]       + b[tid]);
+    yr[tid + 256] = f2h_safe(d1 * inv_std * w[tid + 256] + b[tid + 256]);
+    yr[tid + 512] = f2h_safe(d2 * inv_std * w[tid + 512] + b[tid + 512]);
 }
 
 // Fused QKV bias + 2D RoPE + transpose to [n_heads=12, N_tok, head_dim=64]
@@ -175,20 +180,20 @@ __global__ void k_qkv_bias_rope_split(const __half* __restrict__ qkv,   // [N_to
     // Q + RoPE: rotate_half([x1, x2]) = [-x2, x1]
     const float q0 = __half2float(qkv[base_in + d]) + qkv_b[b_off + d];
     const float q1 = __half2float(qkv[base_in + d + 32]) + qkv_b[b_off + d + 32];
-    Q[dst_off + d]      = __float2half(q0 * c0 - q1 * s0);
-    Q[dst_off + d + 32] = __float2half(q1 * c1 + q0 * s1);
+    Q[dst_off + d]      = f2h_safe(q0 * c0 - q1 * s0);
+    Q[dst_off + d + 32] = f2h_safe(q1 * c1 + q0 * s1);
 
     // K + RoPE
     const float k0 = __half2float(qkv[base_in + 768 + d]) + qkv_b[768 + b_off + d];
     const float k1 = __half2float(qkv[base_in + 768 + d + 32]) + qkv_b[768 + b_off + d + 32];
-    K[dst_off + d]      = __float2half(k0 * c0 - k1 * s0);
-    K[dst_off + d + 32] = __float2half(k1 * c1 + k0 * s1);
+    K[dst_off + d]      = f2h_safe(k0 * c0 - k1 * s0);
+    K[dst_off + d + 32] = f2h_safe(k1 * c1 + k0 * s1);
 
     // V (no RoPE)
     const float v0 = __half2float(qkv[base_in + 1536 + d]) + qkv_b[1536 + b_off + d];
     const float v1 = __half2float(qkv[base_in + 1536 + d + 32]) + qkv_b[1536 + b_off + d + 32];
-    V[dst_off + d]      = __float2half(v0);
-    V[dst_off + d + 32] = __float2half(v1);
+    V[dst_off + d]      = f2h_safe(v0);
+    V[dst_off + d + 32] = f2h_safe(v1);
 }
 
 // Fast row-wise softmax on attention scores [12 * N, N] (F32) -> probs [12 * N, N] (FP16)
@@ -219,6 +224,7 @@ __global__ void k_softmax_f32_to_f16(const float* __restrict__ scores,
         __syncthreads();
     }
     const float max_v = smem[0];
+    __syncthreads();
 
     float local_sum = 0.0f;
     if (cnt <= 8) {
@@ -265,29 +271,29 @@ __global__ void k_merge_heads_12x64(const __half* __restrict__ src,
     dst[idx] = src[(h * n_tokens + tok) * 64 + d];
 }
 
-// Fused: cur[tok, c] += (x[tok, c] + bias[c]) * ls[c]
-__global__ void k_bias_ls_residual(__half* __restrict__ cur,
-                                   const __half* __restrict__ x,
+// Fused: cur[tok, c] += (x[tok, c] + bias[c]) * ls[c]  (pure FP32 residual stream)
+__global__ void k_bias_ls_residual(float* __restrict__ cur,
+                                   const float* __restrict__ x,
                                    const float* __restrict__ bias,
                                    const float* __restrict__ ls,
                                    int n_tokens, int C) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_tokens * C) return;
     const int c = idx % C;
-    const float v = __half2float(cur[idx]) + (__half2float(x[idx]) + bias[c]) * ls[c];
-    cur[idx] = __float2half(v);
+    cur[idx] += (x[idx] + bias[c]) * ls[c];
 }
 
-// Fused in-place: x[tok, c] = gelu_erf(x[tok, c] + bias[c])
-__global__ void k_bias_gelu_erf(__half* __restrict__ x,
+// Fused: dst[tok, c] = gelu_erf(src_f32[tok, c] + bias[c]) -> FP16 clamped
+__global__ void k_bias_gelu_erf(const float* __restrict__ src,
+                                __half* __restrict__ dst,
                                 const float* __restrict__ bias,
                                 int n_tokens, int C) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_tokens * C) return;
     const int c = idx % C;
-    const float v = __half2float(x[idx]) + bias[c];
+    const float v = src[idx] + bias[c];
     const float g = 0.5f * v * (1.0f + erff(v * 0.7071067811865475244f));
-    x[idx] = __float2half(g);
+    dst[idx] = f2h_safe(g);
 }
 
 // Fused PixelShuffle from token Linear output [ph*pw, OC*s*s] + bias[OC*s*s] -> [OC, ph*s, pw*s]
@@ -314,7 +320,7 @@ __global__ void k_proj_up_pixelshuffle(const __half* __restrict__ src,
     const int tok = py * pw + px;
     const int ch = (c * s + ky) * s + kx;
     const float v = __half2float(src[tok * (oc * s * s) + ch]) + bias[ch];
-    dst[idx] = __float2half(v);
+    dst[idx] = f2h_safe(v);
 }
 
 // Fused tokens [n_patches, OC] + bias[OC] -> NCHW [OC, ph, pw]
@@ -328,7 +334,7 @@ __global__ void k_tokens_bias_to_nchw(const __half* __restrict__ src,
     const int p = idx % n_patches;
     const int c = idx / n_patches;
     const float v = __half2float(src[p * oc + c]) + bias[c];
-    dst[idx] = __float2half(v);
+    dst[idx] = f2h_safe(v);
 }
 
 // Fused spatial NCHW ops:
@@ -351,7 +357,7 @@ __global__ void k_spatial_epilogue(const __half* __restrict__ src,
     } else if (mode == 2 && skip) {
         v += __half2float(skip[idx]);
     }
-    dst[idx] = __float2half(v);
+    dst[idx] = f2h_safe(v);
 }
 
 // Exact PyTorch F.interpolate(..., mode='bilinear', align_corners=False) on NCHW FP16
@@ -389,7 +395,7 @@ __global__ void k_bilinear_upsample(const __half* __restrict__ src,
 
     const float top = v00 + wx * (v01 - v00);
     const float bot = v10 + wx * (v11 - v10);
-    dst[idx] = __float2half(top + wy * (bot - top));
+    dst[idx] = f2h_safe(top + wy * (bot - top));
 }
 
 // 2x PixelShuffle + bias + ReLU: src [4*OC, H, W] -> dst [OC, 2*H, 2*W]
@@ -416,7 +422,7 @@ __global__ void k_pixelshuffle_2x_bias_relu(const __half* __restrict__ src,
     const int sc = (c * 2 + py) * 2 + px;
     float v = __half2float(src[(sc * h + iy) * w + ix]) + bias[sc];
     if (v < 0.0f) v = 0.0f;
-    dst[idx] = __float2half(v);
+    dst[idx] = f2h_safe(v);
 }
 
 // Global average pool on NCHW [C, HW] -> [C] FP16 (1 block of 256 threads per channel)
@@ -438,7 +444,7 @@ __global__ void k_global_avg_pool(const __half* __restrict__ src,
         if (tid < off) smem[tid] += smem[tid + off];
         __syncthreads();
     }
-    if (tid == 0) dst[c] = __float2half(smem[0] / static_cast<float>(HW));
+    if (tid == 0) dst[c] = f2h_safe(smem[0] / static_cast<float>(HW));
 }
 
 // Classifier head tiny MLP on GPU (C=256 -> 64 -> 3), writes 3 floats
@@ -474,7 +480,7 @@ __global__ void k_bias_sigmoid_to_f32(const __half* __restrict__ src,
                                       int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float v = __half2float(src[i]) + bias[0];
+    const float v = fminf(fmaxf(__half2float(src[i]) + bias[0], -40.0f), 40.0f);
     dst[i] = 1.0f / (1.0f + __expf(-v));
 }
 
@@ -583,7 +589,7 @@ struct Ben3RocmBackend::Impl {
     float* d_in_f32 = nullptr;
     __half* d_pixels = nullptr;     // [3, H, W]
     __half* d_patch_out = nullptr;  // [768, ph, pw]
-    __half* d_cur = nullptr;        // [N_tok, 768]
+    float* d_cur = nullptr;         // [N_tok, 768] F32 residual stream (prevents FP16 register-token overflow)
     __half* d_norm = nullptr;       // [N_tok, 768]
     __half* d_qkv = nullptr;        // [N_tok, 2304]
     __half* d_q = nullptr;          // [12, N_tok, 64]
@@ -592,8 +598,9 @@ struct Ben3RocmBackend::Impl {
     float* d_attn_scores = nullptr; // [12, N_tok, N_tok] F32
     __half* d_attn_probs = nullptr; // [12, N_tok, N_tok] F16
     __half* d_attn = nullptr;       // [N_tok, 768]
-    __half* d_proj = nullptr;       // [N_tok, 768]
-    __half* d_mlp = nullptr;        // [N_tok, 3072]
+    float* d_proj = nullptr;        // [N_tok, 768] F32
+    float* d_mlp_f32 = nullptr;     // [N_tok, 3072] F32
+    __half* d_mlp = nullptr;        // [N_tok, 3072] F16
     __half* d_tapped[4] = {nullptr, nullptr, nullptr, nullptr};  // [N_patch, 768]
 
     float* d_rope_cos = nullptr;    // [N_tok, 64]
@@ -645,6 +652,7 @@ struct Ben3RocmBackend::Impl {
     bool alloc_dev(T*& ptr, size_t count, std::string* err_out) {
         const size_t bytes = count * sizeof(T);
         HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&ptr), bytes), err_out);
+        HIP_CHECK(hipMemsetAsync(ptr, 0, bytes, stream), err_out);
         compute_bytes += bytes;
         return true;
     }
@@ -688,6 +696,7 @@ struct Ben3RocmBackend::Impl {
         free_dev(d_attn_probs);
         free_dev(d_attn);
         free_dev(d_proj);
+        free_dev(d_mlp_f32);
         free_dev(d_mlp);
         free_dev(d_rope_cos);
         free_dev(d_rope_sin);
@@ -833,6 +842,21 @@ struct Ben3RocmBackend::Impl {
         return true;
     }
 
+    // Token Linear with FP32 output (same FP16 WMMA inputs/math, zero FP16 overflow before LayerScale/GELU)
+    bool gemm_token_f32_out(const __half* X, const __half* W, float* Y,
+                            int N, int IC, int OC, std::string* err_out = nullptr) {
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        HIPBLAS_CHECK(hipblasGemmEx(
+            blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+            OC, N, IC, &alpha,
+            W, HIP_R_16F, IC,
+            X, HIP_R_16F, IC,
+            &beta, Y, HIP_R_32F, OC,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), err_out);
+        return true;
+    }
+
     // Spatial 1x1 Conv: Y[OC, HW] = W[OC, IC] @ X[IC, HW]  (zero transpose!)
     bool gemm_conv1x1(const __half* X, const __half* W, __half* Y,
                       int HW, int IC, int OC, std::string* err_out = nullptr) {
@@ -878,6 +902,7 @@ struct Ben3RocmBackend::Impl {
         if (!alloc_dev(d_attn_probs, static_cast<size_t>(num_heads) * n_tokens * n_tokens, err_out)) return false;
         if (!alloc_dev(d_attn, static_cast<size_t>(n_tokens) * hidden_size, err_out)) return false;
         if (!alloc_dev(d_proj, static_cast<size_t>(n_tokens) * hidden_size, err_out)) return false;
+        if (!alloc_dev(d_mlp_f32, static_cast<size_t>(n_tokens) * 3072, err_out)) return false;
         if (!alloc_dev(d_mlp, static_cast<size_t>(n_tokens) * 3072, err_out)) return false;
         for (int i = 0; i < 4; ++i) {
             if (!alloc_dev(d_tapped[i], static_cast<size_t>(n_patches) * hidden_size, err_out)) return false;
@@ -913,6 +938,8 @@ struct Ben3RocmBackend::Impl {
 
         // Allocate temporary MIOpen workspace for algorithm search, then shrink to exact max needed
         HIP_CHECK(hipMalloc(&d_miopen_ws, miopen_ws_cap), err_out);
+        HIP_CHECK(hipMemsetAsync(d_miopen_ws, 0, miopen_ws_cap, stream), err_out);
+        HIP_CHECK(hipStreamSynchronize(stream), err_out);
 
         // Setup all MIOpen ConvOps (fast find mode)
         size_t max_ws = 0;
@@ -990,8 +1017,23 @@ struct Ben3RocmBackend::Impl {
         d_miopen_ws = nullptr;
         if (max_ws > 0) {
             HIP_CHECK(hipMalloc(&d_miopen_ws, max_ws), err_out);
+            HIP_CHECK(hipMemsetAsync(d_miopen_ws, 0, max_ws, stream), err_out);
             compute_bytes += max_ws;
         }
+
+        // Zero output/scratch tensors after MIOpen algorithm benchmarking so Frame #1
+        // never sees stale benchmark artifacts or NaNs in beta=0 paths.
+        HIP_CHECK(hipMemsetAsync(d_patch_out, 0, static_cast<size_t>(hidden_size) * n_patches * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_sp_a, 0, max_sp * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_sp_b, 0, max_sp * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_sp_c, 0, max_sp * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_path, 0, max_sp * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_feat, 0, static_cast<size_t>(64) * h * w * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_rn[0], 0, static_cast<size_t>(256) * (4 * ph) * (4 * pw) * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_rn[1], 0, static_cast<size_t>(256) * (2 * ph) * (2 * pw) * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_rn[2], 0, static_cast<size_t>(256) * ph * pw * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_rn[3], 0, static_cast<size_t>(256) * (ph / 2) * (pw / 2) * sizeof(__half), stream), err_out);
+        HIP_CHECK(hipMemsetAsync(d_alpha, 0, static_cast<size_t>(w) * h * sizeof(float), stream), err_out);
 
         HIP_CHECK(hipStreamSynchronize(stream), err_out);
 
@@ -1064,17 +1106,17 @@ struct Ben3RocmBackend::Impl {
             }
             hipLaunchKernelGGL(k_merge_heads_12x64, dim3(grid(n_tokens * 768)), dim3(kBlk), 0, stream,
                                d_q, d_attn, n_tokens);
-            if (!gemm_token(d_attn, w16(p + ".attn.o.w"), d_proj, n_tokens, 768, 768)) return false;
+            if (!gemm_token_f32_out(d_attn, w16(p + ".attn.o.w"), d_proj, n_tokens, 768, 768)) return false;
             hipLaunchKernelGGL(k_bias_ls_residual, dim3(grid(n_tokens * 768)), dim3(kBlk), 0, stream,
                                d_cur, d_proj, w32(p + ".attn.o.b"), w32(p + ".ls1"), n_tokens, 768);
 
-            // norm2 -> up_proj -> bias+GELU -> down_proj -> ls2+res
+            // norm2 -> up_proj(F32 out) -> bias+GELU(->F16) -> down_proj(F32 out) -> ls2+res(F32)
             hipLaunchKernelGGL(k_layernorm_768, dim3(n_tokens), dim3(256), 0, stream,
                                d_cur, w32(p + ".norm2.w"), w32(p + ".norm2.b"), d_norm, n_tokens, ln_eps);
-            if (!gemm_token(d_norm, w16(p + ".mlp.up.w"), d_mlp, n_tokens, 768, 3072)) return false;
+            if (!gemm_token_f32_out(d_norm, w16(p + ".mlp.up.w"), d_mlp_f32, n_tokens, 768, 3072)) return false;
             hipLaunchKernelGGL(k_bias_gelu_erf, dim3(grid(n_tokens * 3072)), dim3(kBlk), 0, stream,
-                               d_mlp, w32(p + ".mlp.up.b"), n_tokens, 3072);
-            if (!gemm_token(d_mlp, w16(p + ".mlp.down.w"), d_proj, n_tokens, 3072, 768)) return false;
+                               d_mlp_f32, d_mlp, w32(p + ".mlp.up.b"), n_tokens, 3072);
+            if (!gemm_token_f32_out(d_mlp, w16(p + ".mlp.down.w"), d_proj, n_tokens, 3072, 768)) return false;
             hipLaunchKernelGGL(k_bias_ls_residual, dim3(grid(n_tokens * 768)), dim3(kBlk), 0, stream,
                                d_cur, d_proj, w32(p + ".mlp.down.b"), w32(p + ".ls2"), n_tokens, 768);
 
@@ -1085,9 +1127,8 @@ struct Ben3RocmBackend::Impl {
             else if (i == 7) tap_idx = 2;
             else if (i == 10) tap_idx = 3;
             if (tap_idx >= 0) {
-                (void)hipMemcpyAsync(d_tapped[tap_idx], d_cur + num_prefix * 768,
-                                     static_cast<size_t>(n_patches) * 768 * sizeof(__half),
-                                     hipMemcpyDeviceToDevice, stream);
+                hipLaunchKernelGGL(k_f32_to_f16, dim3(grid(n_patches * 768)), dim3(kBlk), 0, stream,
+                                   d_cur + num_prefix * 768, d_tapped[tap_idx], n_patches * 768);
             }
         }
 

@@ -90,7 +90,7 @@ struct Ben3FilterData {
     bool crop_output = true;
     float soft_min = 0.02f;
     float soft_max = 0.98f;
-    float temporal_ema = 0.15f;
+    float temporal_ema = 0.40f;
     bool debug_mask = false;
 
     // Cached source/output dimensions
@@ -131,7 +131,7 @@ struct Ben3FilterData {
     ben3::BackendMode req_backend = ben3::BackendMode::Auto;
     uint32_t req_w = 384;
     uint32_t req_h = 512;
-    float req_ema = 0.15f;
+    float req_ema = 0.40f;
 
     // Input slot (render thread -> worker)
     bool has_input_frame = false;
@@ -148,6 +148,8 @@ struct Ben3FilterData {
 
     // Diagnostics
     std::atomic<bool> engine_ready{false};
+    uint64_t infer_count = 0;
+    uint64_t render_log_count = 0;
 };
 
 void worker_loop(Ben3FilterData* f) {
@@ -164,6 +166,7 @@ void worker_loop(Ben3FilterData* f) {
     std::vector<float> ema_f32;
     std::vector<uint8_t> local_mask_u8;
     bool has_ema_prev = false;
+    int last_head_idx = -1;
 
     while (true) {
         uint64_t target_gen = 0;
@@ -253,24 +256,77 @@ void worker_loop(Ben3FilterData* f) {
         alpha_f32.resize(n_pix);
         local_mask_u8.resize(n_pix);
 
-        if (!engine.infer_rgb_u8(local_rgb.data(), alpha_f32.data(), nullptr)) {
+        ben3::InferResult infer_res;
+        if (!engine.infer_rgb_u8(local_rgb.data(), alpha_f32.data(), &infer_res)) {
             continue;
         }
 
+        f->infer_count++;
+        if (f->infer_count == 1 || f->infer_count == 15) {
+            double rgb_sum = 0.0;
+            uint8_t rgb_max = 0;
+            for (uint8_t v : local_rgb) {
+                rgb_sum += v;
+                if (v > rgb_max) rgb_max = v;
+            }
+            double a_sum = 0.0;
+            float a_max = 0.0f;
+            for (float a : alpha_f32) {
+                a_sum += a;
+                if (a > a_max) a_max = a;
+            }
+            blog(LOG_INFO,
+                 "[neon-obs-ben3] Frame #%llu (%ux%u): rgb_mean=%.1f rgb_max=%u | alpha_mean=%.3f alpha_max=%.3f | head=%d (%.2f,%.2f,%.2f) %.1fms",
+                 static_cast<unsigned long long>(f->infer_count), cur_w, cur_h,
+                 local_rgb.empty() ? 0.0 : (rgb_sum / local_rgb.size()),
+                 static_cast<unsigned>(rgb_max),
+                 alpha_f32.empty() ? 0.0 : (a_sum / alpha_f32.size()),
+                 a_max,
+                 infer_res.best_mask_idx, infer_res.scores[0], infer_res.scores[1], infer_res.scores[2],
+                 infer_res.infer_ms);
+        }
+        if (last_head_idx >= 0 && infer_res.best_mask_idx != last_head_idx) {
+            blog(LOG_INFO,
+                 "[neon-obs-ben3] Mask head switched %d -> %d at frame #%llu (scores=%.2f,%.2f,%.2f)",
+                 last_head_idx, infer_res.best_mask_idx,
+                 static_cast<unsigned long long>(f->infer_count),
+                 infer_res.scores[0], infer_res.scores[1], infer_res.scores[2]);
+        }
+        last_head_idx = infer_res.best_mask_idx;
+
+        size_t nan_count = 0;
+        for (float a : alpha_f32) {
+            if (!std::isfinite(a)) ++nan_count;
+        }
+        if (nan_count > 0) {
+            blog(LOG_WARNING, "[neon-obs-ben3] Frame #%llu had %zu non-finite alpha pixels; skipping EMA update",
+                 static_cast<unsigned long long>(f->infer_count), nan_count);
+            continue;
+        }
+
+        // Motion-adaptive temporal smoothing:
+        // Small outline jitter -> strong stabilization; large motion -> snappy tracking.
         const float keep = std::clamp(ema, 0.0f, 0.90f);
         if (keep > 0.001f && has_ema_prev && ema_f32.size() == n_pix) {
-            const float inv = 1.0f - keep;
+            const float keep_still = std::min(0.88f, keep + 0.35f * (1.0f - keep));
+            const float keep_move = keep * 0.25f;
             for (size_t i = 0; i < n_pix; ++i) {
-                const float v = inv * alpha_f32[i] + keep * ema_f32[i];
+                const float cur_a = std::clamp(alpha_f32[i], 0.0f, 1.0f);
+                const float prev_a = std::isfinite(ema_f32[i]) ? std::clamp(ema_f32[i], 0.0f, 1.0f) : cur_a;
+                const float diff = std::fabs(cur_a - prev_a);
+                const float motion = std::clamp(diff / 0.45f, 0.0f, 1.0f);
+                const float keep_eff = keep_still + motion * (keep_move - keep_still);
+                const float v = (1.0f - keep_eff) * cur_a + keep_eff * prev_a;
                 ema_f32[i] = v;
                 local_mask_u8[i] = static_cast<uint8_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
             }
         } else {
-            ema_f32 = alpha_f32;
+            ema_f32.resize(n_pix);
             has_ema_prev = true;
             for (size_t i = 0; i < n_pix; ++i) {
-                local_mask_u8[i] = static_cast<uint8_t>(
-                    std::lround(std::clamp(alpha_f32[i], 0.0f, 1.0f) * 255.0f));
+                const float cur_a = std::clamp(alpha_f32[i], 0.0f, 1.0f);
+                ema_f32[i] = cur_a;
+                local_mask_u8[i] = static_cast<uint8_t>(std::lround(cur_a * 255.0f));
             }
         }
 
@@ -320,7 +376,7 @@ void filter_get_defaults(obs_data_t* s) {
     obs_data_set_default_bool(s, kPropCropOutput, true);
     obs_data_set_default_double(s, kPropSoftMin, 0.02);
     obs_data_set_default_double(s, kPropSoftMax, 0.98);
-    obs_data_set_default_double(s, kPropTemporalEma, 0.15);
+    obs_data_set_default_double(s, kPropTemporalEma, 0.40);
     obs_data_set_default_bool(s, kPropDebugMask, false);
 }
 
@@ -496,6 +552,15 @@ void filter_video_render(void* data, gs_effect_t*) {
         return;
     }
 
+    if (f->render_log_count == 0) {
+        f->render_log_count = 1;
+        blog(LOG_INFO,
+             "[neon-obs-ben3] First render: target='%s' src=%ux%u crop=(%u,%u %ux%u) out=%ux%u",
+             obs_source_get_name(target), f->src_w, f->src_h,
+             f->geom.crop_x, f->geom.crop_y, f->geom.crop_w, f->geom.crop_h,
+             f->geom.out_w, f->geom.out_h);
+    }
+
     ensure_gpu_buffers(f, f->model_w, f->model_h);
 
     // 1. Render upstream webcam/source into texrender_src (full src_w x src_h)
@@ -510,6 +575,8 @@ void filter_video_render(void* data, gs_effect_t*) {
     gs_ortho(0.0f, static_cast<float>(f->src_w), 0.0f, static_cast<float>(f->src_h),
              -100.0f, 100.0f);
 
+    gs_blend_state_push();
+    gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     const uint32_t parent_flags = obs_source_get_output_flags(target);
     const bool custom_draw = (parent_flags & OBS_SOURCE_CUSTOM_DRAW) != 0;
     const bool async_src = (parent_flags & OBS_SOURCE_ASYNC) != 0;
@@ -518,6 +585,7 @@ void filter_video_render(void* data, gs_effect_t*) {
     } else {
         obs_source_video_render(target);
     }
+    gs_blend_state_pop();
     gs_texrender_end(f->texrender_src);
 
     gs_texture_t* src_tex = gs_texrender_get_texture(f->texrender_src);
