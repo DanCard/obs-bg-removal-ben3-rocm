@@ -1,5 +1,6 @@
 #include "ben3_engine.hpp"
 #include "crop_math.hpp"
+#include "temporal_stabilizer.hpp"
 
 #include <obs-module.h>
 #include <graphics/graphics.h>
@@ -167,9 +168,8 @@ void worker_loop(Ben3FilterData* f) {
 
     std::vector<uint8_t> local_rgb;
     std::vector<float> alpha_f32;
-    std::vector<float> ema_f32;
     std::vector<uint8_t> local_mask_u8;
-    bool has_ema_prev = false;
+    ben3::TemporalStabilizer stabilizer;
     int last_head_idx = -1;
 
     while (true) {
@@ -239,7 +239,7 @@ void worker_loop(Ben3FilterData* f) {
                 cur_backend = target_backend;
                 cur_w = target_w;
                 cur_h = target_h;
-                has_ema_prev = false;
+                stabilizer.reset();
                 f->engine_ready.store(true, std::memory_order_release);
                 const auto st = engine.stats();
                 blog(LOG_INFO, "[obs-bg-removal-ben3-rocm] Ready: %s | %dx%d | weights=%.1f MiB compute=%.1f MiB",
@@ -308,31 +308,7 @@ void worker_loop(Ben3FilterData* f) {
             continue;
         }
 
-        // Motion-adaptive temporal smoothing:
-        // Small outline jitter -> strong stabilization; large motion -> snappy tracking.
-        const float keep = std::clamp(ema, 0.0f, 0.90f);
-        if (keep > 0.001f && has_ema_prev && ema_f32.size() == n_pix) {
-            const float keep_still = std::min(0.88f, keep + 0.35f * (1.0f - keep));
-            const float keep_move = keep * 0.25f;
-            for (size_t i = 0; i < n_pix; ++i) {
-                const float cur_a = std::clamp(alpha_f32[i], 0.0f, 1.0f);
-                const float prev_a = std::isfinite(ema_f32[i]) ? std::clamp(ema_f32[i], 0.0f, 1.0f) : cur_a;
-                const float diff = std::fabs(cur_a - prev_a);
-                const float motion = std::clamp(diff / 0.45f, 0.0f, 1.0f);
-                const float keep_eff = keep_still + motion * (keep_move - keep_still);
-                const float v = (1.0f - keep_eff) * cur_a + keep_eff * prev_a;
-                ema_f32[i] = v;
-                local_mask_u8[i] = static_cast<uint8_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
-            }
-        } else {
-            ema_f32.resize(n_pix);
-            has_ema_prev = true;
-            for (size_t i = 0; i < n_pix; ++i) {
-                const float cur_a = std::clamp(alpha_f32[i], 0.0f, 1.0f);
-                ema_f32[i] = cur_a;
-                local_mask_u8[i] = static_cast<uint8_t>(std::lround(cur_a * 255.0f));
-            }
-        }
+        stabilizer.update(local_rgb.data(), alpha_f32.data(), n_pix, ema, local_mask_u8.data());
 
         {
             std::lock_guard<std::mutex> lock(f->mtx);

@@ -137,6 +137,14 @@ target_include_directories(test_crop_math PRIVATE
 )
 add_test(NAME test_crop_math COMMAND test_crop_math)
 
+add_executable(test_temporal_stabilizer
+    tests/test_temporal_stabilizer.cpp
+)
+target_include_directories(test_temporal_stabilizer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/obs
+)
+add_test(NAME test_temporal_stabilizer COMMAND test_temporal_stabilizer)
+
 add_executable(test_obs_load
     tests/test_obs_load.cpp
 )
