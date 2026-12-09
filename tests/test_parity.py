@@ -78,7 +78,7 @@ def main() -> None:
     parser.add_argument(
         "--video",
         type=Path,
-        default=Path("/home/dcar/projects/talking-head-physic-presentation/ben3-test/test_webcam_head.mp4"),
+        default=Path.home() / "projects/talking-head-physic-presentation/ben3-test/test_webcam_head.mp4",
     )
     parser.add_argument("--frame", type=int, default=40)
     parser.add_argument(

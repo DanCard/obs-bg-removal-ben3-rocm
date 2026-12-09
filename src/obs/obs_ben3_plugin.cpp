@@ -74,7 +74,11 @@ std::string default_model_path() {
         bfree(mod_path);
         return s;
     }
-    return "/home/dcar/projects/neon-obs-ben3/models/ben3-fp16.gguf";
+#ifdef BEN3_DEFAULT_MODEL_PATH
+    return BEN3_DEFAULT_MODEL_PATH;
+#else
+    return "ben3-fp16.gguf";
+#endif
 }
 
 struct Ben3FilterData {
@@ -215,13 +219,13 @@ void worker_loop(Ben3FilterData* f) {
             std::string err;
             bool ok = false;
             if (need_full_init) {
-                blog(LOG_INFO, "[neon-obs-ben3] Loading model '%s' (%ux%u, backend=%d)...",
+                blog(LOG_INFO, "[obs-bg-removal-ben3-rocm] Loading model '%s' (%ux%u, backend=%d)...",
                      target_model.c_str(), target_w, target_h, static_cast<int>(target_backend));
                 ok = engine.init(target_model, static_cast<int>(target_w),
                                  static_cast<int>(target_h), target_backend,
                                  ben3::ConvMode::Direct, &err);
             } else if (target_w != cur_w || target_h != cur_h) {
-                blog(LOG_INFO, "[neon-obs-ben3] Reconfiguring resolution to %ux%u...",
+                blog(LOG_INFO, "[obs-bg-removal-ben3-rocm] Reconfiguring resolution to %ux%u...",
                      target_w, target_h);
                 ok = engine.set_resolution(static_cast<int>(target_w),
                                            static_cast<int>(target_h), &err);
@@ -238,14 +242,14 @@ void worker_loop(Ben3FilterData* f) {
                 has_ema_prev = false;
                 f->engine_ready.store(true, std::memory_order_release);
                 const auto st = engine.stats();
-                blog(LOG_INFO, "[neon-obs-ben3] Ready: %s | %dx%d | weights=%.1f MiB compute=%.1f MiB",
+                blog(LOG_INFO, "[obs-bg-removal-ben3-rocm] Ready: %s | %dx%d | weights=%.1f MiB compute=%.1f MiB",
                      st.backend_name.c_str(), st.width, st.height,
                      st.weight_bytes / (1024.0 * 1024.0),
                      st.compute_bytes / (1024.0 * 1024.0));
             } else {
                 initialized = false;
                 f->engine_ready.store(false, std::memory_order_release);
-                blog(LOG_ERROR, "[neon-obs-ben3] Engine init failed: %s", err.c_str());
+                blog(LOG_ERROR, "[obs-bg-removal-ben3-rocm] Engine init failed: %s", err.c_str());
             }
         }
 
@@ -276,7 +280,7 @@ void worker_loop(Ben3FilterData* f) {
                 if (a > a_max) a_max = a;
             }
             blog(LOG_INFO,
-                 "[neon-obs-ben3] Frame #%llu (%ux%u): rgb_mean=%.1f rgb_max=%u | alpha_mean=%.3f alpha_max=%.3f | head=%d (%.2f,%.2f,%.2f) %.1fms",
+                 "[obs-bg-removal-ben3-rocm] Frame #%llu (%ux%u): rgb_mean=%.1f rgb_max=%u | alpha_mean=%.3f alpha_max=%.3f | head=%d (%.2f,%.2f,%.2f) %.1fms",
                  static_cast<unsigned long long>(f->infer_count), cur_w, cur_h,
                  local_rgb.empty() ? 0.0 : (rgb_sum / local_rgb.size()),
                  static_cast<unsigned>(rgb_max),
@@ -287,7 +291,7 @@ void worker_loop(Ben3FilterData* f) {
         }
         if (last_head_idx >= 0 && infer_res.best_mask_idx != last_head_idx) {
             blog(LOG_INFO,
-                 "[neon-obs-ben3] Mask head switched %d -> %d at frame #%llu (scores=%.2f,%.2f,%.2f)",
+                 "[obs-bg-removal-ben3-rocm] Mask head switched %d -> %d at frame #%llu (scores=%.2f,%.2f,%.2f)",
                  last_head_idx, infer_res.best_mask_idx,
                  static_cast<unsigned long long>(f->infer_count),
                  infer_res.scores[0], infer_res.scores[1], infer_res.scores[2]);
@@ -299,7 +303,7 @@ void worker_loop(Ben3FilterData* f) {
             if (!std::isfinite(a)) ++nan_count;
         }
         if (nan_count > 0) {
-            blog(LOG_WARNING, "[neon-obs-ben3] Frame #%llu had %zu non-finite alpha pixels; skipping EMA update",
+            blog(LOG_WARNING, "[obs-bg-removal-ben3-rocm] Frame #%llu had %zu non-finite alpha pixels; skipping EMA update",
                  static_cast<unsigned long long>(f->infer_count), nan_count);
             continue;
         }
@@ -364,7 +368,7 @@ void ensure_gpu_buffers(Ben3FilterData* f, uint32_t mw, uint32_t mh) {
 }
 
 const char* filter_get_name(void*) {
-    return "BEN3 Background Removal (Neon)";
+    return "BEN3 Background Removal (ROCm)";
 }
 
 void filter_get_defaults(obs_data_t* s) {
@@ -457,7 +461,7 @@ void* filter_create(obs_data_t* settings, obs_source_t* source) {
         char* err = nullptr;
         f->effect = gs_effect_create_from_file(effect_path, &err);
         if (!f->effect) {
-            blog(LOG_ERROR, "[neon-obs-ben3] Failed to compile effect '%s': %s",
+            blog(LOG_ERROR, "[obs-bg-removal-ben3-rocm] Failed to compile effect '%s': %s",
                  effect_path, err ? err : "unknown error");
             bfree(err);
         } else {
@@ -472,7 +476,7 @@ void* filter_create(obs_data_t* settings, obs_source_t* source) {
         }
         bfree(effect_path);
     } else {
-        blog(LOG_ERROR, "[neon-obs-ben3] Could not find ben3_mask.effect in plugin data/");
+        blog(LOG_ERROR, "[obs-bg-removal-ben3-rocm] Could not find ben3_mask.effect in plugin data/");
     }
     obs_leave_graphics();
 
@@ -555,7 +559,7 @@ void filter_video_render(void* data, gs_effect_t*) {
     if (f->render_log_count == 0) {
         f->render_log_count = 1;
         blog(LOG_INFO,
-             "[neon-obs-ben3] First render: target='%s' src=%ux%u crop=(%u,%u %ux%u) out=%ux%u",
+             "[obs-bg-removal-ben3-rocm] First render: target='%s' src=%ux%u crop=(%u,%u %ux%u) out=%ux%u",
              obs_source_get_name(target), f->src_w, f->src_h,
              f->geom.crop_x, f->geom.crop_y, f->geom.crop_w, f->geom.crop_h,
              f->geom.out_w, f->geom.out_h);
@@ -691,7 +695,7 @@ obs_source_info g_ben3_filter = {};
 }  // namespace
 
 extern "C" bool obs_module_load(void) {
-    g_ben3_filter.id = "neon_obs_ben3_filter";
+    g_ben3_filter.id = "obs_bg_removal_ben3_rocm";
     g_ben3_filter.type = OBS_SOURCE_TYPE_FILTER;
     g_ben3_filter.output_flags = OBS_SOURCE_VIDEO;
     g_ben3_filter.get_name = filter_get_name;
@@ -705,10 +709,10 @@ extern "C" bool obs_module_load(void) {
     g_ben3_filter.video_render = filter_video_render;
 
     obs_register_source(&g_ben3_filter);
-    blog(LOG_INFO, "[neon-obs-ben3] Plugin loaded successfully");
+    blog(LOG_INFO, "[obs-bg-removal-ben3-rocm] Plugin loaded successfully");
     return true;
 }
 
 extern "C" void obs_module_unload(void) {
-    blog(LOG_INFO, "[neon-obs-ben3] Plugin unloaded");
+    blog(LOG_INFO, "[obs-bg-removal-ben3-rocm] Plugin unloaded");
 }

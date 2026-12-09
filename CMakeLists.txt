@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(neon-obs-ben3 LANGUAGES C CXX)
+project(obs-bg-removal-ben3-rocm LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -78,36 +78,39 @@ if(BEN3_ENGINE_RPATHS)
 endif()
 
 # OBS Studio video filter plugin module
-add_library(neon-obs-ben3 MODULE
+add_library(obs-bg-removal-ben3-rocm MODULE
     src/obs/obs_ben3_plugin.cpp
 )
-set_target_properties(neon-obs-ben3 PROPERTIES
+set_target_properties(obs-bg-removal-ben3-rocm PROPERTIES
     PREFIX ""
 )
-target_include_directories(neon-obs-ben3 PRIVATE
+target_include_directories(obs-bg-removal-ben3-rocm PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/obs
 )
-target_link_libraries(neon-obs-ben3 PRIVATE
+target_compile_definitions(obs-bg-removal-ben3-rocm PRIVATE
+    BEN3_DEFAULT_MODEL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/models/ben3-fp16.gguf"
+)
+target_link_libraries(obs-bg-removal-ben3-rocm PRIVATE
     ben3_engine
     OBS::libobs
 )
 if(BEN3_ENGINE_RPATHS)
-    set_target_properties(neon-obs-ben3 PROPERTIES
+    set_target_properties(obs-bg-removal-ben3-rocm PROPERTIES
         BUILD_RPATH "${BEN3_ENGINE_RPATHS}"
         INSTALL_RPATH "${BEN3_ENGINE_RPATHS}"
     )
 endif()
 
 # User OBS plugin install target
-set(OBS_USER_PLUGIN_DIR "$ENV{HOME}/.config/obs-studio/plugins/neon-obs-ben3")
+set(OBS_USER_PLUGIN_DIR "$ENV{HOME}/.config/obs-studio/plugins/obs-bg-removal-ben3-rocm")
 add_custom_target(install-obs
-    DEPENDS neon-obs-ben3
+    DEPENDS obs-bg-removal-ben3-rocm
     COMMAND ${CMAKE_COMMAND} -E make_directory "${OBS_USER_PLUGIN_DIR}/bin/64bit"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${OBS_USER_PLUGIN_DIR}/data"
-    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:neon-obs-ben3> "${OBS_USER_PLUGIN_DIR}/bin/64bit/neon-obs-ben3.so"
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:obs-bg-removal-ben3-rocm> "${OBS_USER_PLUGIN_DIR}/bin/64bit/obs-bg-removal-ben3-rocm.so"
     COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/src/obs/ben3_mask.effect" "${OBS_USER_PLUGIN_DIR}/data/ben3_mask.effect"
     COMMAND ${CMAKE_COMMAND} -E create_symlink "${CMAKE_CURRENT_SOURCE_DIR}/models/ben3-fp16.gguf" "${OBS_USER_PLUGIN_DIR}/data/ben3-fp16.gguf"
-    COMMENT "Installing neon-obs-ben3 plugin to ${OBS_USER_PLUGIN_DIR}"
+    COMMENT "Installing obs-bg-removal-ben3-rocm plugin to ${OBS_USER_PLUGIN_DIR}"
 )
 
 # Unit tests
@@ -141,5 +144,5 @@ target_link_libraries(test_obs_load PRIVATE
     OBS::libobs
 )
 add_test(NAME test_obs_load
-    COMMAND test_obs_load $<TARGET_FILE:neon-obs-ben3> "${CMAKE_CURRENT_SOURCE_DIR}/src/obs"
+    COMMAND test_obs_load $<TARGET_FILE:obs-bg-removal-ben3-rocm> "${CMAKE_CURRENT_SOURCE_DIR}/src/obs"
 )

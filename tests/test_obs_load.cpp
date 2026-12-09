@@ -18,10 +18,10 @@ int main(int argc, char** argv) {
     const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
     const std::string bin_path = (argc > 1)
         ? argv[1]
-        : (home + "/.config/obs-studio/plugins/neon-obs-ben3/bin/64bit/neon-obs-ben3.so");
+        : (home + "/.config/obs-studio/plugins/obs-bg-removal-ben3-rocm/bin/64bit/obs-bg-removal-ben3-rocm.so");
     const std::string data_path = (argc > 2)
         ? argv[2]
-        : (home + "/.config/obs-studio/plugins/neon-obs-ben3/data");
+        : (home + "/.config/obs-studio/plugins/obs-bg-removal-ben3-rocm/data");
 
     CHECK(obs_startup("en-US", nullptr, nullptr), "obs_startup");
 
@@ -30,11 +30,11 @@ int main(int argc, char** argv) {
     CHECK(rc == MODULE_SUCCESS && mod != nullptr, "obs_open_module succeeded");
     CHECK(obs_init_module(mod), "obs_init_module returned true");
 
-    const char* name = obs_source_get_display_name("neon_obs_ben3_filter");
-    CHECK(name != nullptr && std::strcmp(name, "BEN3 Background Removal (Neon)") == 0,
+    const char* name = obs_source_get_display_name("obs_bg_removal_ben3_rocm");
+    CHECK(name != nullptr && std::strcmp(name, "BEN3 Background Removal (ROCm)") == 0,
           "filter display name matches");
 
-    obs_data_t* defs = obs_get_source_defaults("neon_obs_ben3_filter");
+    obs_data_t* defs = obs_get_source_defaults("obs_bg_removal_ben3_rocm");
     CHECK(defs != nullptr, "obs_get_source_defaults");
     const char* res = obs_data_get_string(defs, "resolution");
     const char* backend = obs_data_get_string(defs, "backend");
@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
     CHECK(model_path && std::ifstream(model_path).good(), "default model_path exists");
     obs_data_release(defs);
 
-    obs_properties_t* props = obs_get_source_properties("neon_obs_ben3_filter");
+    obs_properties_t* props = obs_get_source_properties("obs_bg_removal_ben3_rocm");
     CHECK(props != nullptr, "obs_get_source_properties");
     const char* expected[] = {
         "model_path", "backend", "resolution", "offset_x", "offset_y",
